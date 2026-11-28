@@ -41,3 +41,7 @@ For a one-off scan, run the command below with your own URL. It prints JSON and 
 ```powershell
 python start.py --scan https://your-site.example/ --max-pages 10
 ```
+
+## License
+
+Licensed under [AGPL-3.0-or-later](LICENSE).
