@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from tester import DETECTOR_REVISION
 from tester.exposure import PROBES, matches, soft404
+from tester.network import describe_key_exchange, server_key_share
 from tester.network import Client, MAX_BODY, NetworkError, Response, ScanCancelled
 from tester.reports import export_report
 from tester.rules import inspect, summarize_findings
@@ -297,6 +298,20 @@ class WireTests(unittest.TestCase):
         with self.assertRaises(NetworkError):
             client.get(url + '/short')
 
+    def test_server_key_share_evidence(self):
+        def hello(extension):
+            body = bytes(34) + bytes([3]) + b"abc" + bytes(3)
+            body += len(extension).to_bytes(2, "big") + extension
+            return b"\x02" + len(body).to_bytes(3, "big") + body
+
+        share = bytes.fromhex("0033 0005 11ec 0001 ab")
+        group = server_key_share(hello(bytes.fromhex("002b 0002 0304") + share))
+        self.assertEqual(describe_key_exchange(group), "X25519MLKEM768 (hybrid ML-KEM)")
+        self.assertEqual(describe_key_exchange(29), "X25519 (classical)")
+        self.assertEqual(describe_key_exchange(0xbeef), "Unclassified group 0xbeef")
+        for extension in (b"", share[:-1], bytes.fromhex("0033 0002 11ec")):
+            self.assertEqual(describe_key_exchange(server_key_share(hello(extension))), "Unobserved")
+
     def test_actual_tls_trust_and_protocol_capabilities(self):
         url = f'https://127.0.0.1:{self.https.server_port}/'
         with self.assertRaises(NetworkError):
@@ -304,6 +319,9 @@ class WireTests(unittest.TestCase):
         trusted = ssl.create_default_context(cafile=str(self.cert))
         with patch('tester.network.ssl.create_default_context', return_value=trusted):
             r = Client(allow_private=True, delay=0).get(url)
+        self.assertRegex(r.tls['certificate_sha256'], r'^[0-9a-f]{64}$')
+        if r.tls['protocol'] == 'TLSv1.3' and hasattr(trusted, '_msg_callback'):
+            self.assertNotEqual(r.tls['key_exchange'], 'Unobserved')
         self.assertTrue(r.tls['verified'])
         self.assertIn('localhost', r.tls['sans'])
         self.assertEqual(r.address, '127.0.0.1')

@@ -30,6 +30,8 @@ Open an occurrence to see the **observed evidence** and **recommended fix**. Rev
 | Optional checks | Enhanced mode raises the page limit to 200 and enables sitemap discovery and exposure checks. TCP reachability and TLS protocol checks are separate options for infrastructure you have permission to test. |
 | Review and export | **Coverage & checks** lists observed pages, evaluated rules, and errors. **Scan history** compares compatible runs. Export HTML or JSON for full scan context, or CSV for findings. |
 
+The default HTTPS crawl records the negotiated protocol, cipher, TLS 1.3 key exchange when observable, and leaf certificate SHA-256 fingerprint. Open **Coverage & checks** for the negotiated group or export HTML or JSON for certificate inventory. A classical group describes the connection made by this client. Check your CDN or TLS terminator configuration for hybrid ML-KEM support, and review certificate migration separately with your issuer. With the optional Python package `cryptography` installed, the checker also records the leaf public key algorithm and the issuer signature algorithm identifier (OID) in JSON and HTML reports. Older reports retain their original observations. An unobserved or unclassified group leaves readiness undetermined. [CISA joint statement](https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities)
+
 Scan only sites you own or have permission to assess. Exclude routes where a GET request can change data. The scanner reads responses and HTML. JavaScript interactions and signed-in workflows that require a browser need separate review.
 
 ## Local data and CLI

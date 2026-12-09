@@ -1,6 +1,7 @@
 """Small HTTP transport with explicit destination, redirect and resource limits."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import re
@@ -15,6 +16,79 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 MAX_BODY = 1_048_576
 METADATA = {"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fd20:ce::254"}
+
+
+# Selected IANA TLS Supported Groups. Preserve unfamiliar IDs for later review.
+TLS_GROUPS = {
+    23: "secp256r1", 24: "secp384r1", 25: "secp521r1", 29: "X25519", 30: "X448",
+    256: "ffdhe2048", 257: "ffdhe3072", 258: "ffdhe4096", 259: "ffdhe6144", 260: "ffdhe8192",
+    512: "MLKEM512", 513: "MLKEM768", 514: "MLKEM1024",
+    4587: "SecP256r1MLKEM768", 4588: "X25519MLKEM768", 4589: "SecP384r1MLKEM1024",
+}
+
+
+def server_key_share(message):
+    """Read the group ID from a final ServerHello key_share (RFC 8446 section 4.2.8)."""
+    if len(message) < 44 or message[0] != 2 or int.from_bytes(message[1:4], "big") != len(message) - 4:
+        return None
+    # Skip header, legacy version, random, session ID, cipher suite and compression.
+    pos = 42 + message[38]
+    if pos + 2 > len(message) or int.from_bytes(message[pos:pos+2], "big") != len(message) - pos - 2:
+        return None
+    pos += 2
+    while pos + 4 <= len(message):
+        kind = int.from_bytes(message[pos:pos+2], "big")
+        size = int.from_bytes(message[pos+2:pos+4], "big")
+        pos += 4
+        if pos + size > len(message):
+            return None
+        if kind == 51:
+            # HelloRetryRequest contains only a requested group, without a key.
+            if size <= 4 or int.from_bytes(message[pos+2:pos+4], "big") != size - 4:
+                return None
+            return int.from_bytes(message[pos:pos+2], "big")
+        pos += size
+    return None
+
+
+def describe_key_exchange(group):
+    if group is None:
+        return "Unobserved"
+    name = TLS_GROUPS.get(group)
+    if name is None:
+        return f"Unclassified group 0x{group:04x}"
+    if group in (4587, 4588, 4589):
+        return f"{name} (hybrid ML-KEM)"
+    if group in (512, 513, 514):
+        return f"{name} (post-quantum)"
+    return f"{name} (classical)"
+
+
+def certificate_algorithms(der):
+    """Inventory the leaf public key and its issuer's signature independently."""
+    try:
+        from cryptography import x509
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    except ImportError:
+        return {"certificate_inventory_status": "Optional cryptography package unavailable"}
+    try:
+        cert = x509.load_der_x509_certificate(der)
+        signature = cert.signature_algorithm_oid.dotted_string
+        result = {"certificate_signature_oid": signature}
+        try:
+            key = cert.public_key()
+            if isinstance(key, rsa.RSAPublicKey):
+                result["certificate_public_key"] = f"RSA {key.key_size}"
+            elif isinstance(key, ec.EllipticCurvePublicKey):
+                result["certificate_public_key"] = f"EC {key.curve.name}"
+            else:
+                result["certificate_public_key"] = cert.public_key_algorithm_oid.dotted_string
+        except (AttributeError, ValueError, UnsupportedAlgorithm):
+            result["certificate_inventory_status"] = "Leaf public key unclassified"
+        return result
+    except (ValueError, UnsupportedAlgorithm):
+        return {"certificate_inventory_status": "Certificate algorithm details unavailable"}
 
 
 def normalize_url(value: str) -> str:
@@ -187,10 +261,24 @@ class Client:
             tls = {}
             if p.scheme == "https":
                 context = ssl.create_default_context() if self.verify_tls else ssl._create_unverified_context()
+                group = None
+
+                def observe_hello(channel, direction, version, content_type, message_type, data):
+                    nonlocal group
+                    if direction == "read" and content_type == 22 and message_type == 2:
+                        group = server_key_share(data)
+
+                # CPython exposes this optional OpenSSL hook. Other runtimes can still crawl.
+                if hasattr(context, "_msg_callback"):
+                    context._msg_callback = observe_hello
                 conn.sock = context.wrap_socket(conn.sock, server_hostname=p.hostname)
                 active_socket[0] = conn.sock
                 cert = conn.sock.getpeercert()
                 tls = {"protocol": conn.sock.version(), "cipher": conn.sock.cipher()[0], "verified": self.verify_tls, "expires": cert.get("notAfter"), "issuer": ", ".join(f"{k}={v}" for group in cert.get("issuer", ()) for k, v in group), "sans": [v for k, v in cert.get("subjectAltName", ()) if k == "DNS"][:100]}
+                tls["key_exchange"] = describe_key_exchange(group if tls["protocol"] == "TLSv1.3" else None)
+                der = conn.sock.getpeercert(binary_form=True)
+                tls["certificate_sha256"] = hashlib.sha256(der).hexdigest()
+                tls.update(certificate_algorithms(der))
             request_headers = {"User-Agent": "XA-Website-Tester/1.1 (owner-authorized assessment)", "Accept": "text/html,application/json,text/plain,*/*;q=0.5", "Accept-Encoding": "identity", "Connection": "close"}
             if self.auth and self.auth_origin == origin(url):
                 request_headers.update(self.auth)

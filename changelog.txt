@@ -1,5 +1,8 @@
 XA Website Tester
 
+2026-12-03
+- Added optional leaf public key and issuer signature inventory to HTTPS coverage and exports.
+
 1.1.0 - 2026-11-26
 - Expanded the catalog to 44 rules, with stronger CSP, cookie, credential-pattern, form and response handling.
 - Added optional scoped sitemap discovery, observed-host inventory, 15 content-confirmed exposure probes and soft-404 suppression.

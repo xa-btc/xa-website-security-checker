@@ -28,11 +28,22 @@ def export_report(scan, project, kind):
     errors = "".join(f'<li>{e(x["url"])}: {e(x["message"])}</li>' for x in r["errors"])
     skipped = "".join(f'<li>{e(x["url"])}: {e(x["reason"])}</li>' for x in r["skipped"])
     pages = "".join(f'<tr><td>{e(p["status"])}</td><td>{e(p["url"])}</td><td>{e(p["elapsed_ms"])} ms</td><td>{e(p["truncated"])}</td></tr>' for p in r["pages"])
+    crypto = []
+    for page in r["pages"]:
+        transport = page.get("tls") or {}
+        if transport.get("protocol"):
+            crypto.append((page["url"], transport["protocol"], transport.get("cipher", ""),
+                           transport.get("key_exchange", "Unrecorded"),
+                           transport.get("certificate_public_key", transport.get("certificate_inventory_status", "Unrecorded")),
+                           transport.get("certificate_signature_oid", "Unrecorded"), transport.get("certificate_sha256", "Unrecorded"),
+                           "Verified" if transport.get("verified") else "Unverified"))
     groups = summarize_findings(r["findings"])
     def table(headers, rows):
         return '<table><thead><tr>' + ''.join(f'<th>{e(h)}</th>' for h in headers) + '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td>{e(v)}</td>' for v in row) + '</tr>' for row in rows) + '</tbody></table>'
     coverage = '<h2>Issue types</h2>' + table(['Issue', 'Severity', 'Occurrences', 'Locations', 'Open / reviewing'], [(g['title'], g['severity'], g['occurrences'], len(g['urls']), g['open_occurrences']) for g in groups])
     coverage += '<h2>Observed hostnames</h2><p>Inventory leads only; other hosts are not automatically scanned.</p>' + table(['Host', 'Source', 'Scope'], [(a['host'], a['source'], a['scope']) for a in r.get('assets', [])])
+    coverage += '<h2>HTTPS cryptographic inventory</h2><p>Each row describes one observed connection. Confirm other supported groups and certificate migration plans with your TLS provider.</p>'
+    coverage += table(['Page', 'TLS', 'Cipher', 'Key exchange', 'Leaf public key', 'Issuer signature OID', 'Leaf certificate SHA-256', 'Certificate trust'], crypto) if crypto else '<p>No HTTPS page recorded.</p>'
     network = r.get('network')
     tls = r.get('tls_checks')
     coverage += '<h2>Selected-host TCP observations</h2><p>' + e(network['note'] if network else 'Not evaluated for this scan.') + '</p>'
