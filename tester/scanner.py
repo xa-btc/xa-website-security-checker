@@ -5,11 +5,12 @@ import threading
 import time
 import posixpath
 import uuid
-from http.cookies import SimpleCookie
 from collections import deque
 from urllib.parse import unquote, urljoin, urlsplit
 
 from .network import Client, NetworkError, ScanCancelled, display_url, normalize_url, origin, upgrade_allowed
+from .privacy import ReportRedactor
+from .review import certificate_inventory, review_guides
 from .rules import RULES, finding, inspect, summarize_findings
 from . import DETECTOR_REVISION
 from .exposure import PROBES, matches, soft404
@@ -41,11 +42,11 @@ def validate_options(values):
 def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=()):
     options = validate_options(options)
     cancel = cancel or threading.Event()
-    update = update or (lambda r: None)
     started = time.monotonic()
     client = Client(allow_private=options["allow_private"], verify_tls=options["verify_tls"], delay=1 / options["rate"], cancel=cancel, auth=auth, blocked_origins=blocked_origins)
     client.auth_origin = origin(url)
     result = {"status": "running", "phase": "Crawling pages", "pages": [], "findings": [], "errors": [], "skipped": [], "checked_rules": [], "requests": 0, "limitations": list(LIMITATIONS), "options": options, "auth_used": bool(auth), "duration_seconds": 0}
+    result.update(skip_counts={}, queued_unvisited=0)
     result.update(detector_revision=DETECTOR_REVISION, assets=[], probes=[], discovery=[], network=None, tls_checks=None)
     result["limitations"].extend(["Observed hostnames are inventory leads only; they are not automatically scanned. TCP inventory is opt-in and tests only the selected hostname's resolved IPs; no exploit or authentication attempts.", "TLS protocol probes send no application credentials and assess capability separately from certificate trust. Handshake failures are inconclusive."])
     if not options["verify_tls"]:
@@ -54,30 +55,7 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
     findings, checked, seen = {}, set(), set()
     first_url = None
     assets_seen = set()
-    secrets = set()
-    for key, value in (auth or {}).items():
-        if value:
-            secrets.add(value)
-        if key == "Authorization" and " " in value:
-            secrets.add(value.split(" ", 1)[1])
-        if key == "Cookie":
-            for chunk in value.split(";"):
-                if "=" in chunk:
-                    secrets.add(chunk.split("=", 1)[1].strip())
-
-    def scrub(value, field=None):
-        if isinstance(value, str) and field in {"title", "url", "evidence", "detail", "note", "content_type"}:
-            for secret in sorted(secrets, key=len, reverse=True):
-                if secret and (len(secret) >= 8 or value == secret):
-                    value = value.replace(secret, "[redacted]")
-            value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255}|xox[baprs]-[A-Za-z0-9-]{20,})\b", "[redacted-token]", value)
-            value = re.sub(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)", "[redacted-private-key]", value)
-            return value
-        if isinstance(value, list):
-            return [scrub(v, field) for v in value]
-        if isinstance(value, dict):
-            return {k: scrub(v, k) for k, v in value.items()}
-        return value
+    redactor = ReportRedactor(auth)
     root_origin = origin(url)
     queue = deque([(url, 0)])
     exclusions = [x.strip().lower() for x in options["exclude_paths"].splitlines() if x.strip()]
@@ -93,16 +71,23 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
         return scoped and not any(x in path.lower() for x in exclusions)
 
     def add_skip(target, reason):
+        # Count decisions even when the retained example list is full.
+        counts = result["skip_counts"]
+        counts[reason] = counts.get(reason, 0) + 1
         if len(result["skipped"]) < 100:
             result["skipped"].append({"url": display_url(target), "reason": reason})
 
     def publish():
+        if update is None and result["status"] == "running":
+            return
         result["findings"] = sorted(findings.values(), key=lambda f: (['critical', 'high', 'medium', 'low', 'info'].index(f['severity']), f['title'], f['url']))
         result["checked_rules"] = sorted(checked)
         result["finding_groups"] = summarize_findings(result["findings"])
+        result["queued_unvisited"] = len({target for target, _ in queue if target not in seen})
         result["requests"] = client.requests
         result["duration_seconds"] = round(time.monotonic() - started, 1)
-        update(scrub(result))
+        if update is not None:
+            update(redactor.snapshot(result))
 
     def asset(target, source):
         try:
@@ -170,9 +155,13 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
                     if kind == "sitemapindex":
                         if len(maps) < 10:
                             maps.append(link)
+                        else:
+                            add_skip(link, "Sitemap queue limit reached.")
                     elif options["max_depth"] >= 1 and discovered < 2000 and len(queue) < 2000:
                         queue.append((link, 1))
                         discovered += 1
+                    else:
+                        add_skip(link, "Depth limit reached." if options["max_depth"] < 1 else "Discovery queue limit reached (2,000 URLs).")
             except (NetworkError, ValueError) as exc:
                 result["errors"].append({"url": display_url(target), "message": str(exc)})
         if maps:
@@ -187,7 +176,9 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
             if target in chain:
                 raise NetworkError("Redirect loop detected.")
             chain.add(target)
+            redactor.remember_query(target)
             response = client.get(target, headers=headers)
+            redactor.remember_cookies(response)
             if response.status in (301, 302, 303, 307, 308) and response.header("location"):
                 try:
                     next_url = normalize_url(urljoin(target, response.header("location")))
@@ -229,20 +220,12 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
                 for san in response.tls.get("sans", []):
                     if "*" not in san:
                         asset("https://" + san, "certificate SAN; ownership unverified")
-                for key, value in response.headers:
-                    if key.lower() == "set-cookie":
-                        jar = SimpleCookie()
-                        try:
-                            jar.load(value)
-                            secrets.update(cookie.value for cookie in jar.values() if cookie.value)
-                        except Exception:
-                            pass
                 seen.add(response.url)
-                observed, doc, tested = inspect(response)
+                observed, doc, tested = inspect(response, redact=redactor.text)
                 for f in observed:
                     findings[f["id"]] = f
                 checked.update(tested)
-                page = {"url": display_url(response.url), "status": response.status, "title": doc.title[:200] if doc else "", "elapsed_ms": response.elapsed_ms, "depth": depth, "content_type": response.header("content-type")[:120], "truncated": response.truncated, "tls": response.tls, "address": response.address, "checked_rules": sorted(tested)}
+                page = {"url": display_url(response.url), "status": response.status, "title": redactor.text(doc.title, "title")[:200] if doc else "", "elapsed_ms": response.elapsed_ms, "depth": depth, "content_type": redactor.text(response.header("content-type"), "content_type")[:120], "truncated": response.truncated, "tls": response.tls, "address": response.address, "checked_rules": sorted(tested)}
                 result["pages"].append(page)
                 if response.truncated:
                     result["errors"].append({"url": page["url"], "message": "Body truncated at 1 MiB; analysis is partial."})
@@ -284,12 +267,13 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
                 message = str(exc)
                 result["errors"].append({"url": display_url(target), "message": message})
                 if message.startswith("TLS certificate verification"):
-                    f = finding("tls.invalid", target, message)
+                    f = finding("tls.invalid", target, redactor.text(message, "message"))
                     findings[f["id"]] = f
                     checked.add("tls.invalid")
             publish()
-        if queue:
-            result["limitations"].append(f"Page/time/request limit left {len(queue)} queued URL entries unvisited (entries may contain duplicates).")
+        pending = len({target for target, _ in queue if target not in seen})
+        if pending:
+            result["limitations"].append(f"Page/time/request limit left {pending} distinct queued URLs unvisited.")
         if options["exposure_checks"] and result["pages"] and not cancel.is_set():
             result["phase"] = "Checking exposure and CORS"
             publish()
@@ -361,7 +345,7 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
         result["status"] = "completed" if result["pages"] and not result["errors"] else ("partial" if observed_any else "failed")
         if result["status"] == "completed" and any(r is not None and not r.get("complete", True) for r in (result["network"], result["tls_checks"])):
             result["status"] = "partial"
-        if result["status"] == "completed" and (queue or result["skipped"]):
+        if result["status"] == "completed" and (pending or result["skipped"]):
             result["limitations"].append("Completed means the configured scan finished, not that the whole website was covered; review skipped URLs.")
         result["phase"] = "Finished"
     except ScanCancelled:
@@ -372,4 +356,7 @@ def run_scan(url, options, cancel=None, update=None, auth=None, blocked_origins=
     finally:
         client.auth.clear()
         publish()
-    return scrub(result)
+    final = redactor.snapshot(result)
+    final["certificates"] = certificate_inventory(final)
+    final["review_guides"] = review_guides(final["findings"])
+    return final

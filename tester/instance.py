@@ -21,7 +21,7 @@ class InstanceLock:
                 fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.handle.close()
-            raise RuntimeError("This data directory is already open in another Website Tester process.") from None
+            raise RuntimeError("This data directory is already open in another XA Website Security Checker process.") from None
 
     def close(self):
         if not self.handle.closed:

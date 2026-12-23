@@ -1,4 +1,15 @@
-XA Website Tester
+XA Website Security Checker
+
+2026-12-22
+- Added a ten-item manual review checklist per website. It keeps human evidence separate from automated results and report exports.
+- Added false-positive reviews, new and recurring filters, and manual verification steps for all 44 existing checks.
+- Compared verified leaf certificates by host and port. Coverage now shows issuer, expiry and fingerprint details.
+- Explained gaps between scans, counted skips beyond the 100-example limit and highlighted partial coverage.
+- Added --memory-only for temporary dashboards and counts-only exports in the dashboard and CLI.
+- Improved HTML navigation, printing, mobile layouts and CSV formula handling.
+- Masked more reflected credentials, cookie values and query data before saving. Reduced repeat work in redaction and history polling.
+- Preserved unreadable scan records, recovered from worker failures and limited crash log details.
+- Isolated local dashboard sessions by port, restricted browser permissions and disabled authentication fields without verified HTTPS.
 
 2026-12-03
 - Added optional leaf public key and issuer signature inventory to HTTPS coverage and exports.

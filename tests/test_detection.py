@@ -2,6 +2,7 @@
 import copy
 import errno
 import gzip
+import hashlib
 import json
 import socket
 import ssl
@@ -331,6 +332,46 @@ class WireTests(unittest.TestCase):
         self.assertNotEqual(states['TLSv1'], 'supported')
         self.assertEqual(states['TLSv1'], 'inconclusive')
         self.assertEqual(len(capabilities['observations']), 4)
+
+    def test_dashboard_certificate_history_matches_real_loopback_leaf(self):
+        url = f"https://127.0.0.1:{self.https.server_port}/"
+        der = ssl.PEM_cert_to_DER_cert(self.cert.read_text(encoding="ascii"))
+        expected = hashlib.sha256(der).hexdigest()
+        options = {**DEFAULTS, "allow_private": True}
+        trusted = ssl.create_default_context(cafile=str(self.cert))
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(folder)
+            project = store.save_project({"name": "Local TLS fixture", "url": url, "options": options})
+            for comparison in ("No comparable sample", "Seen in baseline"):
+                ident = store.create_scan(project["id"], options, False)
+                with patch("tester.network.ssl.create_default_context", return_value=trusted):
+                    result = run_scan(url, options, update=lambda data: store.update_scan(ident, data))
+                self.assertEqual(result["status"], "completed", result["errors"])
+                scan = store.scan(ident)
+                leaf, = scan["result"]["certificates"]
+                self.assertEqual(leaf["comparison"], comparison)
+                self.assertTrue(leaf["verified"])
+                self.assertEqual(leaf["fingerprint"], expected)
+                self.assertEqual(leaf["endpoint"], f"127.0.0.1:{self.https.server_port}")
+                self.assertNotEqual(leaf["issuer"], "Unrecorded")
+                self.assertGreater(ssl.cert_time_to_seconds(leaf["expires"]), time.time())
+                self.assertIn(expected.encode(), export_report(scan, project, "html")[0])
+                self.assertNotIn(expected.encode(), export_report(scan, project, "summary")[0])
+                if leaf["signature_oid"] != "Unrecorded":
+                    self.assertRegex(leaf["signature_oid"], r"^\d+(?:\.\d+)+$")
+                    self.assertNotEqual(leaf["public_key"], "Unrecorded")
+                else:
+                    self.assertIn("unavailable", leaf["public_key"].lower())
+
+    def test_unverified_loopback_certificate_does_not_imply_trust(self):
+        url = f"https://127.0.0.1:{self.https.server_port}/"
+        result = run_scan(url, {**DEFAULTS, "allow_private": True, "verify_tls": False})
+        leaf, = result["certificates"]
+        self.assertFalse(leaf["verified"])
+        self.assertEqual(leaf["expires"], "Unrecorded")
+        self.assertEqual(leaf["comparison"], "No comparable sample")
+        self.assertNotIn("tls.expiring", result["checked_rules"])
+        self.assertTrue(any("verification was disabled" in msg for msg in result["limitations"]))
 
     def test_tls_requires_https_and_cancels(self):
         self.assertFalse(tls_inventory('http://127.0.0.1/', True, threading.Event())['complete'])

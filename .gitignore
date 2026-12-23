@@ -15,11 +15,14 @@
 
 !/tester/
 !/tester/__init__.py
+!/tester/checklist.py
 !/tester/demo.py
 !/tester/exposure.py
 !/tester/instance.py
 !/tester/network.py
+!/tester/privacy.py
 !/tester/reports.py
+!/tester/review.py
 !/tester/rules.py
 !/tester/scanner.py
 !/tester/server.py
@@ -29,6 +32,8 @@
 !/tests/
 !/tests/test_application.py
 !/tests/test_detection.py
+!/tests/test_review.py
+!/tests/test_checklist.py
 !/tests/fixtures/
 !/tests/fixtures/README.md
 # Disposable TLS pair for the loopback regression suite.

@@ -120,13 +120,20 @@ def finding(rule, url, evidence, detail="", confidence="high"):
     return {"id": key, "rule": rule, "title": title, "severity": severity, "category": category, "url": location, "evidence": evidence[:1600], "remediation": fix, "cwe": cwe, "confidence": confidence, "detail": detail, "status": "open"}
 
 
+REVIEW_STATUSES = {"open": "Open", "reviewing": "Reviewing", "accepted": "Accepted risk", "false_positive": "False positive"}
+
+
 def summarize_findings(findings):
     groups = {}
     for item in findings:
         key = item.get("rule", item["id"])
-        group = groups.setdefault(key, {"rule": key, "title": item.get("title", key), "severity": item.get("severity", "info"), "occurrences": 0, "open_occurrences": 0, "urls": [], "finding_ids": []})
+        group = groups.setdefault(key, {"rule": key, "title": item.get("title", key), "severity": item.get("severity", "info"), "occurrences": 0, "open_occurrences": 0, "accepted_occurrences": 0, "false_positive_occurrences": 0, "urls": [], "finding_ids": []})
         group["occurrences"] += 1
-        group["open_occurrences"] += item.get("status", "open") != "accepted"
+        status = item.get("status", "open")
+        if status in ("accepted", "false_positive"):
+            group[status + "_occurrences"] += 1
+        else:
+            group["open_occurrences"] += 1
         group["finding_ids"].append(item["id"])
         if item.get("url") and item["url"] not in group["urls"]:
             group["urls"].append(item["url"])
@@ -165,13 +172,16 @@ def permissive_scripts(policy):
     return capabilities
 
 
-def inspect(response):
+def inspect(response, *, redact=None):
     r = response
     findings = []
     checked = set()
     def check(rule, condition, evidence, detail="", confidence="high"):
         checked.add(rule)
         if condition:
+            # Mask before the 1,600-character evidence cap cuts through a credential.
+            if redact is not None:
+                evidence = redact(evidence, "evidence")
             findings.append(finding(rule, r.url, evidence, detail, confidence))
     https = urlsplit(r.url).scheme == "https"
     check("transport.http", not https, "The observed response was served over HTTP.")

@@ -142,7 +142,9 @@ def display_url(url: str) -> str:
     except ValueError:
         return "[invalid URL]"
     # Query values may contain sessions or personal data. Never store them.
-    query = "&".join(part.split("=", 1)[0] + "=[redacted]" for part in p.query.split("&") if part)
+    # Bare query segments can be opaque tokens rather than parameter names.
+    query = "&".join(part.partition("=")[0] + "=[redacted]" if "=" in part else "[redacted]"
+                     for part in p.query.split("&") if part)
     # Discovered HTML URLs can contain userinfo even though target URLs reject it.
     return urlunsplit((p.scheme, p.netloc.rsplit("@", 1)[-1], p.path, query, ""))
 

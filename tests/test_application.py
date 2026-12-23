@@ -130,6 +130,31 @@ class ScannerTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(r))
         self.assertFalse(any(secret in result for result in saved))
 
+    def test_reflections_are_removed_from_snapshots_groups_and_exports(self):
+        base = "https://test.invalid/"
+        token = "MixedCaseSecret123"
+        cookie = "redirect-cookie-value"
+        target = base + cookie
+        redirect = Response(base, 302, [("Location", target), ("Set-Cookie", f"sid={cookie}; Path=/")], "", 1)
+        html = (f"<title>Account 92471 {'x' * 175}{token}</title>"
+                f'<script src="https://{token}.invalid/app.js"></script><a href="/error">Next</a>')
+        page = Response(target, 200, [("Content-Type", "text/html")], html, 1)
+        saved = []
+        with patch.object(Client, "get", side_effect=[redirect, page, NetworkError(f"Request failed for {token} and 92471")]):
+            result = run_scan(base, DEFAULTS, auth={"Authorization": f"Bearer {token}", "Cookie": "pin=92471"}, update=saved.append)
+        self.assertTrue(result["finding_groups"])
+        self.assertTrue(any(a["host"] == "[redacted].invalid" for a in result["assets"]))
+        self.assertEqual(result["errors"][-1]["message"], "Request failed for [redacted] and [redacted]")
+        self.assertIn("Account [redacted]", result["pages"][0]["title"])
+        self.assertGreaterEqual(len(saved), 2)
+        outputs = [json.dumps(saved), json.dumps(result)]
+        for kind in ("json", "html", "csv"):
+            data, _ = export_report({"result": result, "created_at": "today"}, {"name": "Example", "url": base}, kind)
+            outputs.append(data.decode("utf-8-sig"))
+        for output in outputs:
+            for secret in (cookie, token[:10], "92471"):
+                self.assertNotIn(secret.lower(), output.lower())
+
     def test_cookie_values_cannot_rewrite_scan_state_or_ids(self):
         response = Response("https://test.invalid/", 200, [("Content-Type", "text/html"), ("Set-Cookie", "scan_status=completed; Path=/"), ("Set-Cookie", "rule=headers.csp; Path=/")], "<title>completed</title>", 1)
         with patch.object(Client, "get", return_value=response):
@@ -218,6 +243,31 @@ class ScannerTests(unittest.TestCase):
         self.assertIn(b"'=cmd()", csv)
 
 
+class SummaryTests(unittest.TestCase):
+    def test_summary_ignores_private_fields_and_totals_all_dispositions(self):
+        private = "INTERNAL-FIXTURE-07"
+        observation = dict.fromkeys(["id", "rule", "severity", "status", "note", "url", "title", "evidence"], private)
+        result = {"status": "partial", "pages": [{"url": private, "truncated": True}],
+                  "errors": [{"message": private}], "options": {"path_scope": private},
+                  "findings": [observation, {**observation, "severity": "high", "status": "accepted"}]}
+        scan = {"id": private, "created_at": private, "result": result}
+        body, mime = export_report(scan, {"name": private, "url": private}, "summary")
+        self.assertEqual(mime, "text/html; charset=utf-8")
+        self.assertNotIn(private.encode(), body)
+        self.assertIn(b"Partial", body)
+        self.assertIn(b"Coverage is incomplete", body)
+        self.assertIn(b"2 recorded occurrences", body)
+        self.assertEqual(body.count(b"Other / unrecorded</th><td>1"), 2)
+        self.assertIn(b"Accepted risk</th><td>1", body)
+        self.assertIn(b"High</th><td>1", body)
+
+    def test_summary_does_not_interpolate_unknown_scan_state(self):
+        body, _ = export_report({"result": {"status": "<script>", "pages": []}}, {}, "summary")
+        self.assertNotIn(b"<script>", body)
+        self.assertIn(b"Unknown", body)
+        self.assertIn(b"Coverage is incomplete", body)
+
+
 class PersistenceTests(unittest.TestCase):
     def test_second_instance_preserves_running_scan(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -242,6 +292,44 @@ class PersistenceTests(unittest.TestCase):
                 self.assertEqual(first["project_id"], second["project_id"])
             finally:
                 second_app.shutdown()
+
+    def test_false_positive_is_reversible_scoped_and_separate_from_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            project = store.save_project({"name": "One", "url": "https://example.test/"})
+            other = store.save_project({"name": "Two", "url": project["url"]})
+            with patch.object(Client, "get", return_value=Response(project["url"], 200, [("Content-Type", "text/html")], "<title>Example</title>", 1)):
+                result = run_scan(project["url"], DEFAULTS)
+            original = result["findings"][0]
+            result["findings"] = [{**original, "id": key} for key in ["a", "b", "c", "d"]]
+            ids = []
+            for owner in (project, project, other):
+                ident = store.create_scan(owner["id"], DEFAULTS, False)
+                store.update_scan(ident, result)
+                ids.append(ident)
+            for key, status in [("a", "false_positive"), ("b", "accepted"), ("c", "reviewing")]:
+                store.set_triage(project["id"], key, status, "Review rationale")
+            store = Store(directory)
+            scan = store.scan(ids[1])
+            group = scan["result"]["finding_groups"][0]
+            self.assertEqual(group["occurrences"], 4)
+            self.assertEqual(group["open_occurrences"], 2)
+            self.assertEqual(group["accepted_occurrences"], 1)
+            self.assertEqual(group["false_positive_occurrences"], 1)
+            self.assertEqual(scan["result"]["comparison"]["new"], 0)
+            self.assertEqual(store.scan(ids[0])["result"]["findings"][0]["status"], "false_positive")
+            self.assertEqual(store.scan(ids[2])["result"]["findings"][0]["status"], "open")
+            for kind in ("json", "csv"):
+                self.assertIn(b"false_positive", export_report(scan, project, kind)[0])
+            self.assertIn(b"False positive</span>", export_report(scan, project, "html")[0])
+            summary = export_report(scan, project, "summary")[0]
+            self.assertIn(b"False positive</th><td>1", summary)
+            self.assertNotIn(b"Review rationale", summary)
+            store.set_triage(project["id"], "a", "open", "")
+            self.assertEqual(store.scan(ids[1])["result"]["finding_groups"][0]["open_occurrences"], 3)
+            for invalid in ("dismissed", None, []):
+                with self.assertRaises(ValueError):
+                    store.set_triage(project["id"], "a", invalid, "")
 
     def test_history_triage_comparison_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -299,6 +387,93 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/", headers={"Host": "attacker.test"})[0], 403)
         self.assertEqual(self.request("GET", "/api/state", headers={**headers, "Sec-Fetch-Site": "cross-site"})[0], 403)
 
+    def test_local_dashboard_isolation_headers_and_private_parse_errors(self):
+        status, _, headers = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        security = dict(headers)
+        self.assertEqual(security["Cross-Origin-Resource-Policy"], "same-origin")
+        self.assertEqual(security["Cross-Origin-Opener-Policy"], "same-origin")
+        self.assertIn("object-src 'none'", security["Content-Security-Policy"])
+        self.assertIn("frame-src 'none'", security["Content-Security-Policy"])
+        for bad in (b'{"note":"fixture-private"', b'{"note":"fixture-private\xff"}', b"[" * 1400 + b"]" * 1400):
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            try:
+                conn.request("POST", "/api/projects", bad, {"Content-Type": "application/json", "Cookie": self.cookie})
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 400)
+                message = json.loads(reply.read())["error"]
+                # Deep arrays may parse successfully on runtimes with a higher recursion limit.
+                if bad.startswith(b"["):
+                    self.assertIn(message, ("Expected a valid UTF-8 JSON request.", "Expected a JSON object."))
+                else:
+                    self.assertEqual(message, "Expected a valid UTF-8 JSON request.")
+            finally:
+                conn.close()
+
+    def test_dashboard_sessions_can_coexist_on_different_ports(self):
+        app = Application(self.temp.name, memory_only=True)
+        server = make_server(app, 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def get(path, cookie=""):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request("GET", path, headers={"Cookie": cookie})
+                reply = conn.getresponse()
+                return reply.status, reply.read(), reply.getheader("Set-Cookie")
+            finally:
+                conn.close()
+
+        try:
+            status, _, header = get("/")
+            self.assertEqual(status, 200)
+            for flag in ("HttpOnly", "SameSite=Strict", "Path=/api/"):
+                self.assertIn(flag, header)
+            second = header.split(";")[0]
+            self.assertNotEqual(self.cookie.split("=")[0], second.split("=")[0])
+            both = self.cookie + "; " + second
+            self.assertEqual(get("/api/state", self.cookie)[0], 401)
+            status, data, _ = get("/api/state", both)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(data)["memory_only"])
+            status, data, _ = self.request("GET", "/api/state", headers={"Cookie": both})
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(data)["memory_only"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            app.shutdown()
+
+    def test_manual_review_is_private_and_validates_revisions(self):
+        p = self.app.store.save_project({"name": "Checklist", "url": "https://store.example/"})
+        path = f'/api/projects/{p["id"]}/checklist'
+        headers = {"Cookie": self.cookie}
+        self.assertEqual(self.request("GET", path)[0], 401)
+        body = {"note": "PRIVATE-REF", "status": "reviewed", "revision": 0}
+        route = path + "/logging"
+        self.assertEqual(self.request("POST", route, body)[0], 401)
+        self.assertEqual(self.request("POST", route, body, {**headers, "Origin": "https://other.example"})[0], 403)
+        self.assertEqual(self.request("POST", route, body, headers)[0], 200)
+        self.assertEqual(self.request("POST", route, body, headers)[0], 400)
+        self.assertIn(b"PRIVATE-REF", self.request("GET", path, headers=headers)[1])
+        self.assertNotIn(b"PRIVATE-REF", self.request("GET", "/api/state", headers=headers)[1])
+
+    def test_counts_download_requires_session_and_omits_identifiers(self):
+        project = self.app.store.save_project({"name": "Private fixture", "url": "https://private.invalid/"})
+        ident = self.app.store.create_scan(project["id"], DEFAULTS, False)
+        route = f"/api/scans/{ident}/summary"
+        self.assertEqual(self.request("GET", route)[0], 401)
+        status, body, headers = self.request("GET", route, headers={"Cookie": self.cookie})
+        self.assertEqual(status, 200)
+        headers = dict(headers)
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="scan-summary.html"')
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["Permissions-Policy"], "camera=(), microphone=(), geolocation=()")
+        self.assertIn(b"Queued", body)
+        self.assertNotIn(ident.encode(), body)
+        self.assertNotIn(b"private.invalid", body)
+        self.assertNotIn(b"Private fixture", body)
+
     def test_authenticated_transport_restrictions(self):
         project = self.app.store.save_project({"name": "No TLS", "url": "http://localhost:1234/", "options": {"allow_private": True}})
         with self.assertRaises(ValueError):
@@ -337,6 +512,11 @@ class ApiTests(unittest.TestCase):
         f = result["result"]["findings"][0]
         status, _, _ = self.request("POST", f'/api/scans/{ident}/findings/{f["id"]}', {"status": "reviewing", "note": "Investigating"}, headers)
         self.assertEqual(status, 200)
+        route = f'/api/scans/{ident}/findings/{f["id"]}'
+        self.assertEqual(self.request("POST", route, {"status": "false_positive", "note": "Verified manually"}, headers)[0], 200)
+        _, body, _ = self.request("GET", f"/api/scans/{ident}", headers=headers)
+        self.assertEqual(json.loads(body)["result"]["findings"][0]["status"], "false_positive")
+        self.assertEqual(self.request("POST", route, {"status": "unrecognized"}, headers)[0], 400)
 
 
 if __name__ == "__main__":

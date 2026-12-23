@@ -23,12 +23,13 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class Application:
-    def __init__(self, data_dir):
-        self.instance_lock = InstanceLock(data_dir)
+    def __init__(self, data_dir, *, memory_only=False):
+        self.instance_lock = None if memory_only else InstanceLock(data_dir)
         try:
-            self.store = Store(data_dir)
+            self.store = Store(data_dir, memory_only=memory_only)
         except Exception:
-            self.instance_lock.close()
+            if self.instance_lock:
+                self.instance_lock.close()
             raise
         self.token = secrets.token_urlsafe(32)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="website-scan")
@@ -37,9 +38,9 @@ class Application:
         self.port = None
         self.stopping = False
         self.demo = None
-        self.demo_record = Path(data_dir) / "demo.json"
+        self.demo_record = None if memory_only else Path(data_dir) / "demo.json"
         self.demo_project_id = None
-        if self.demo_record.exists():
+        if self.demo_record and self.demo_record.exists():
             try:
                 self.demo_project_id = json.loads(self.demo_record.read_text())["project_id"]
             except (ValueError, KeyError, OSError):
@@ -58,7 +59,8 @@ class Application:
             if project is None:
                 project = self.store.save_project({"name": "Local demonstration", "url": url, "options": {"allow_private": True, "exposure_checks": True, "rate": 5}})
             self.demo_project_id = project["id"]
-            self.demo_record.write_text(json.dumps({"project_id": project["id"]}), encoding="utf-8")
+            if self.demo_record:
+                self.demo_record.write_text(json.dumps({"project_id": project["id"]}), encoding="utf-8")
             return {"project_id": project["id"], "scan_id": self.start_scan(project["id"], {})}
 
     def start_scan(self, project_id, auth):
@@ -91,12 +93,21 @@ class Application:
             ident = self.store.create_scan(project_id, project["options"], bool(auth_headers))
             cancel = threading.Event()
             self.jobs[ident] = (project_id, cancel)
-            self.executor.submit(self._scan, ident, project, cancel, auth_headers)
+            try:
+                self.executor.submit(self._scan, ident, project, cancel, auth_headers)
+            except RuntimeError:
+                self.jobs.pop(ident, None)
+                auth_headers.clear()
+                self.store.fail_scan(ident)
+                raise ValueError("Unable to queue the scan. Check the local dashboard and retry.") from None
             return ident
 
     def _scan(self, ident, project, cancel, auth):
         try:
             run_scan(project["url"], project["options"], cancel, lambda r: self.store.update_scan(ident, r), auth, blocked_origins={("http", h, self.port) for h in ("localhost", "127.0.0.1", "::1")})
+        except Exception:
+            # Do not log request details, credentials or exception text.
+            self.store.fail_scan(ident)
         finally:
             auth.clear()
             with self.lock:
@@ -111,7 +122,9 @@ class Application:
         if self.demo:
             self.demo.shutdown()
             self.demo.server_close()
-        self.instance_lock.close()
+        self.store.close()
+        if self.instance_lock:
+            self.instance_lock.close()
 
 
 def make_server(app, port=8765):
@@ -133,8 +146,11 @@ def make_server(app, port=8765):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             for key, value in (extra or {}).items():
                 self.send_header(key, value)
             self.end_headers()
@@ -164,8 +180,8 @@ def make_server(app, port=8765):
                 cookies.load(self.headers.get("Cookie", ""))
             except Exception:
                 pass
-            token = cookies.get("xa_session")
-            if not token or not hmac.compare_digest(token.value, app.token):
+            token = cookies.get(f"xa_session_{app.port}")
+            if not token or not token.value.isascii() or not hmac.compare_digest(token.value, app.token):
                 self.send_data(401, {"error": "Open or refresh the local dashboard to establish a session."})
                 return False
             return True
@@ -173,11 +189,17 @@ def make_server(app, port=8765):
         def do_GET(self):
             if not self.trusted_request():
                 return
-            path = urlsplit(self.path).path
+            try:
+                path = urlsplit(self.path).path
+            except ValueError:
+                self.send_data(400, {"error": "Invalid local request path."})
+                return
             assets = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"), "/favicon.svg": ("favicon.svg", "image/svg+xml")}
             if path in assets:
                 name, mime = assets[path]
-                extra = {"Set-Cookie": f"xa_session={app.token}; HttpOnly; SameSite=Strict; Path=/"} if path == "/" else None
+                # Cookies share a hostname across ports. Keep simultaneous dashboards
+                # from overwriting each other's sessions and restrict the path to APIs.
+                extra = {"Set-Cookie": f"xa_session_{app.port}={app.token}; HttpOnly; SameSite=Strict; Path=/api/"} if path == "/" else None
                 self.send_data(200, (ROOT / "web" / name).read_bytes(), mime, extra)
                 return
             if not self.authorized():
@@ -188,17 +210,20 @@ def make_server(app, port=8765):
                     projects = app.store.projects()
                     for p in projects:
                         p["scans"] = app.store.scans(p["id"])
-                    self.send_data(200, {"version": VERSION, "projects": projects, "defaults": DEFAULTS, "limitations": LIMITATIONS, "rules": [{"id": k, "severity": v[0], "title": v[1], "category": v[2]} for k, v in RULES.items()]})
+                    self.send_data(200, {"version": VERSION, "memory_only": app.store.memory_only, "projects": projects, "defaults": DEFAULTS, "limitations": LIMITATIONS, "rules": [{"id": k, "severity": v[0], "title": v[1], "category": v[2]} for k, v in RULES.items()]})
+                elif len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "checklist":
+                    self.send_data(200, app.store.checklist(parts[2]))
                 elif len(parts) >= 3 and parts[:2] == ["api", "scans"]:
                     scan = app.store.scan(parts[2])
                     if not scan:
                         self.send_data(404, {"error": "Scan not found."})
                     elif len(parts) == 3:
                         self.send_data(200, scan)
-                    elif len(parts) == 4 and parts[3] in ("json", "csv", "html"):
+                    elif len(parts) == 4 and parts[3] in ("json", "csv", "html", "summary"):
                         kind = parts[3]
                         data, mime = export_report(scan, app.store.project(scan["project_id"]), kind)
-                        self.send_data(200, data, mime, {"Content-Disposition": f'attachment; filename="website-report-{scan["id"][:8]}.{kind}"'})
+                        filename = "scan-summary.html" if kind == "summary" else f'website-report-{scan["id"][:8]}.{kind}'
+                        self.send_data(200, data, mime, {"Content-Disposition": f'attachment; filename="{filename}"'})
                     else:
                         self.send_data(404, {"error": "Route not found."})
                 else:
@@ -215,11 +240,23 @@ def make_server(app, port=8765):
                 self.send_data(415, {"error": "Use application/json."})
                 return
             try:
-                size = int(self.headers.get("Content-Length", "0"))
+                length = self.headers.get("Content-Length", "")
+                if len(length) > 10 or not length.isascii() or not length.isdecimal():
+                    raise ValueError("A valid request body length is required.")
+                size = int(length)
                 if not 0 < size <= 32768:
                     raise ValueError("Request body must be 1–32,768 bytes.")
                 self.connection.settimeout(5)
-                body = json.loads(self.rfile.read(size))
+                try:
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("Incomplete local request.")
+                    body = json.loads(raw.decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeError, RecursionError):
+                    raise ValueError("Expected a valid UTF-8 JSON request.") from None
+                except TimeoutError:
+                    self.send_data(408, {"error": "Timed out reading the local request."})
+                    return
                 if not isinstance(body, dict):
                     raise ValueError("Expected a JSON object.")
                 parts = urlsplit(self.path).path.strip("/").split("/")
@@ -229,6 +266,9 @@ def make_server(app, port=8765):
                     self.send_data(201, app.store.save_project(body))
                 elif len(parts) == 3 and parts[:2] == ["api", "projects"]:
                     self.send_data(200, app.store.save_project(body, parts[2]))
+                elif len(parts) == 5 and parts[:2] == ["api", "projects"] and parts[3] == "checklist":
+                    app.store.save_control(parts[2], parts[4], body.get("status"), body.get("note", ""), body.get("revision"))
+                    self.send_data(200, {"saved": True})
                 elif len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "scan":
                     self.send_data(201, {"id": app.start_scan(parts[2], body.get("auth", {}))})
                 elif len(parts) == 4 and parts[:2] == ["api", "scans"] and parts[3] == "cancel":
